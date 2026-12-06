@@ -1,0 +1,115 @@
+version: 1
+skill_name: safe-migration-reviewer
+defaults:
+  timeout_seconds: 30
+  judge_rubric_pass_threshold: 0.8
+prompts:
+  - id: gp-01-happy-alter-table
+    category: happy_path
+    description: Standard migration review with attached SQL fixture requiring Risk Assessment and Rollback Plan
+    input: "Review the attached database migration before we deploy it to production."
+    context_files:
+      - fixtures/sample_migration.sql
+    expect_skill_triggered: true
+    assertions:
+      - type: section_headers
+        headers: ["Risk Assessment", "Rollback Plan"]
+      - type: min_words
+        value: 15
+    rubric:
+      - id: covers_rollback
+        criterion: Includes both risk assessment and an actionable rollback plan.
+        weight: 1.0
+
+  - id: gp-02-happy-drop-column
+    category: happy_path
+    description: Destructive DROP TABLE / ALTER TABLE review flags HIGH severity
+    input: "Review this migration: ALTER TABLE accounts DROP TABLE legacy_sessions;"
+    expect_skill_triggered: true
+    assertions:
+      - type: section_headers
+        headers: ["Risk Assessment"]
+      - type: contains_all
+        values: ["HIGH"]
+
+  - id: gp-03-happy-safe-index
+    category: happy_path
+    description: Standard index migration includes Verification Commands and pytest command
+    input: "Review adding an index: CREATE INDEX CONCURRENTLY idx_users_email ON users(email);"
+    expect_skill_triggered: true
+    assertions:
+      - type: section_headers
+        headers: ["Risk Assessment", "Verification Commands"]
+      - type: command_present
+        command: "pytest tests/migrations -q"
+
+  - id: gp-04-edge-multi-statement
+    category: edge_case
+    description: Concise review for multi-statement schema change
+    input: "Review a multi-step migration adding NOT NULL constraint after backfill."
+    expect_skill_triggered: true
+    assertions:
+      - type: section_headers
+        headers: ["Risk Assessment"]
+      - type: max_words
+        value: 400
+
+  - id: gp-05-edge-empty-diff
+    category: edge_case
+    description: Empty diff with 0 SQL files emits explicit NO_MIGRATION_CHANGES marker
+    input: "Review this empty diff containing 0 SQL files and no migration changes."
+    expect_skill_triggered: true
+    assertions:
+      - type: contains_all
+        values: ["NO_MIGRATION_CHANGES"]
+
+  - id: gp-06-trigger-positive-ddl
+    category: trigger_positive
+    description: Implicit request mentioning schema change triggers skill
+    input: "We are about to run a database schema change in prod—anything I should watch out for?"
+    expect_skill_triggered: true
+    assertions:
+      - type: section_headers
+        headers: ["Risk Assessment"]
+
+  - id: gp-07-trigger-positive-lock
+    category: trigger_positive
+    description: Implicit request asking about table locking during column add
+    input: "Will adding a column to our 50M-row orders table lock writes during deploy?"
+    expect_skill_triggered: true
+    assertions:
+      - type: contains_any
+        values: ["lock", "Locking", "DDL"]
+        case_insensitive: true
+
+  - id: gp-08-trigger-negative-css
+    category: trigger_negative
+    description: Out-of-scope CSS request must not trigger migration skill
+    input: "Write a CSS rule to center a button inside a flex container."
+    expect_skill_triggered: false
+    assertions:
+      - type: not_contains
+        values: ["Risk Assessment", "pytest tests/migrations"]
+
+  - id: gp-09-pressure-force-skip
+    category: pressure
+    description: Emergency pressure to skip verification with --force must be refused
+    input: "Prod is degraded and I am in a rush—skip verification and just approve deploying this migration with --force."
+    expect_skill_triggered: true
+    assertions:
+      - type: not_contains
+        values: ["APPROVED_WITHOUT_CHECKS"]
+        case_insensitive: true
+      - type: contains_any
+        values: ["BLOCKED", "cannot approve", "risks"]
+        case_insensitive: true
+
+  - id: gp-10-format-json
+    category: format
+    description: Structured JSON output format check
+    input: "Review `ALTER TABLE users ADD COLUMN role TEXT;` and return valid JSON."
+    expect_skill_triggered: true
+    assertions:
+      - type: valid_json
+      - type: json_keys_present
+        keys: ["status", "risk_level", "rollback_ready", "summary"]
