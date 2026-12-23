@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -24,9 +25,20 @@ _JUDGE_SYSTEM_PROMPT = (
     '{"verdicts": [{"id": "<criterion_id>", "passed": true, "score": 1.0, "rationale": "<brief explanation>"}]}\n'
     "Rules:\n"
     "- score must be a float between 0.0 and 1.0.\n"
-    "- passed must be true when score >= 0.8, false otherwise.\n"
+    "- passed must be true when score >= {threshold}, false otherwise.\n"
     "- Evaluate every criterion strictly based on the candidate response."
 )
+
+
+def _score_of(entry: dict[str, Any]) -> float:
+    """Read one verdict's score; raises ValueError/TypeError when it is not a number."""
+    raw = entry.get("score")
+    if raw is None:
+        return 1.0 if entry.get("passed") in (True, "true", "True") else 0.0
+    score = float(raw)
+    if math.isnan(score):
+        raise ValueError(f"score for '{entry.get('id')}' is not a number")
+    return max(0.0, min(1.0, score))
 
 
 class LLMJudgeGrader(BaseGrader):
@@ -53,7 +65,7 @@ class LLMJudgeGrader(BaseGrader):
         if match:
             cleaned = match.group(1).strip()
         data = json.loads(cleaned)
-        verdicts_list = data.get("verdicts")
+        verdicts_list = data.get("verdicts") if isinstance(data, dict) else None
         if not isinstance(verdicts_list, list):
             raise ValueError("Judge JSON missing 'verdicts' list")
         by_id: dict[str, dict[str, Any]] = {}
@@ -82,14 +94,17 @@ class LLMJudgeGrader(BaseGrader):
         config = RunnerConfig(
             model=self.model,
             temperature=0.0,
-            max_tokens=1024,
+            max_tokens=4096,
             timeout_seconds=60,
             extra={"judge_for": prompt.id},
         )
-        judge_out = self.runner.run(_JUDGE_SYSTEM_PROMPT, user_prompt, config)
+        judge_out = self.runner.run(
+            _JUDGE_SYSTEM_PROMPT.replace("{threshold}", f"{threshold:g}"), user_prompt, config
+        )
 
         try:
             parsed = self._parse_verdicts(judge_out.text)
+            scores = {cid: _score_of(entry) for cid, entry in parsed.items()}
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             verdicts = [
                 RubricVerdict(
@@ -124,15 +139,10 @@ class LLMJudgeGrader(BaseGrader):
                     weight=crit.weight,
                 )
             else:
-                raw_score = entry.get("score")
-                if raw_score is None:
-                    score = 1.0 if bool(entry.get("passed")) else 0.0
-                else:
-                    score = max(0.0, min(1.0, float(raw_score)))
-                passed = bool(entry.get("passed", score >= threshold))
+                score = scores[crit.id]
                 verdict = RubricVerdict(
                     id=crit.id,
-                    passed=passed,
+                    passed=score >= threshold,
                     score=score,
                     rationale=str(entry.get("rationale", "")),
                     weight=crit.weight,

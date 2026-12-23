@@ -8,6 +8,7 @@ from typing import Any
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from skill_harness.models import (
     ABLiftReport,
@@ -20,20 +21,20 @@ from skill_harness.models import (
     ValidationResult,
 )
 
-_STATUS_STYLE: dict[DiffStatus, str] = {
-    DiffStatus.REGRESSION: "bold red",
-    DiffStatus.IMPROVED: "bold green",
-    DiffStatus.STILL_FAILING: "yellow",
-    DiffStatus.STILL_PASSING: "dim green",
-    DiffStatus.FLAKY_SHIFT: "bold magenta",
-    DiffStatus.ADDED: "cyan",
-    DiffStatus.REMOVED: "dim",
-}
+
+def trigger_note(count: int) -> str:
+    return (
+        f"Trigger checks skipped on {count} prompt(s): this runner cannot tell whether a skill "
+        "triggered, so they were graded on their assertions only"
+    )
 
 
 def _make_console() -> tuple[Console, StringIO]:
     buf = StringIO()
-    console = Console(file=buf, force_terminal=False, color_system=None, width=160)
+    # markup=False: "[...]" in a prompt, message or model answer is text, not styling.
+    console = Console(
+        file=buf, force_terminal=False, color_system=None, width=160, markup=False, highlight=False
+    )
     return console, buf
 
 
@@ -45,7 +46,11 @@ def _render_run_to_console(console: Console, run: RunRecord) -> None:
         f"Pass Rate: {meta.passed_prompts}/{meta.total_prompts} ({meta.pass_rate:.1%}) | "
         f"Flaky: {meta.flaky_prompts}"
     )
-    console.print(Panel(header, title="skill-harness Run Summary"))
+    if meta.errored_prompts:
+        header += f"\nIncomplete: {meta.errored_prompts} prompt(s) could not be run or judged"
+    if meta.trigger_checks_skipped:
+        header += f"\n{trigger_note(meta.trigger_checks_skipped)}"
+    console.print(Panel(Text(header), title="skill-harness Run Summary"))
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("Prompt ID")
@@ -57,6 +62,9 @@ def _render_run_to_console(console: Console, run: RunRecord) -> None:
     for r in run.results:
         status_txt = "FLAKY" if r.flaky else ("PASS" if r.passed else "FAIL")
         failed_msgs = [a.message for a in r.assertion_results if not a.passed]
+        if r.error:
+            status_txt = "ERROR"
+            failed_msgs.insert(0, r.error)
         detail = "; ".join(failed_msgs[:2]) if failed_msgs else "All assertions passed"
         if r.rubric_result is not None:
             detail += f" | rubric={r.rubric_result.weighted_score:.2f}"
@@ -77,9 +85,10 @@ def _render_diff_to_console(console: Console, diff: DiffReport) -> None:
         f"Pass Rate: {s.pass_rate_a:.1%} -> {s.pass_rate_b:.1%} ({s.pass_rate_delta:+.1%}) | "
         f"Regressions: {s.regressions} | Improved: {s.improved} | "
         f"Still Failing: {s.still_failing} | Still Passing: {s.still_passing} | "
+        f"Flaky Shifts: {s.flaky_shift} | Not Run: {s.not_run} | "
         f"High Drift: {s.high_drift_count}"
     )
-    console.print(Panel(summary_text, title="skill-harness Diff Summary"))
+    console.print(Panel(Text(summary_text), title="skill-harness Diff Summary"))
 
     table = Table(show_header=True, header_style="bold")
     table.add_column("Prompt ID")
@@ -90,8 +99,7 @@ def _render_diff_to_console(console: Console, diff: DiffReport) -> None:
     table.add_column("Assertion Flips")
 
     for p in diff.prompts:
-        style = _STATUS_STYLE.get(p.status, "")
-        status_label = f"[{style}]{p.status.value}[/{style}]" if style else p.status.value
+        status_label = p.status.value
         if p.high_drift:
             status_label += " [HIGH DRIFT]"
         before_s = f"{p.before_pass_count}/{p.before_total_runs}" if p.before_total_runs else "-"
@@ -104,7 +112,10 @@ def _render_diff_to_console(console: Console, diff: DiffReport) -> None:
     for reg in regressions:
         if reg.unified_output_diff:
             console.print(
-                Panel(reg.unified_output_diff.strip(), title=f"REGRESSION Diff: {reg.prompt_id}")
+                Panel(
+                    Text(reg.unified_output_diff.strip()),
+                    title=Text(f"REGRESSION Diff: {reg.prompt_id}"),
+                )
             )
 
 

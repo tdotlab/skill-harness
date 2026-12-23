@@ -8,15 +8,18 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from skill_harness.models import (
+    AssertionSpec,
     AssertionType,
     EvalSuite,
+    GoldenPrompt,
     PromptCategory,
     ScaffoldResult,
     SkillFrontmatter,
     SkillPackage,
+    SuiteDefaults,
     ValidationIssue,
     ValidationResult,
 )
@@ -28,6 +31,12 @@ _KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _skill_folder(skill_dir: Path | str) -> Path:
+    """Accept the skill's folder or the SKILL.md in it."""
+    path = Path(skill_dir)
+    return path.parent if path.is_file() and path.name == "SKILL.md" else path
 
 
 def _discover_referenced_files(skill_dir: Path, body: str) -> dict[str, str]:
@@ -113,9 +122,38 @@ def parse_skill_md(skill_dir: Path | str, include_refs: bool = False) -> SkillPa
     )
 
 
+def _needs(assertion: AssertionSpec) -> str | None:
+    """Say what an assertion lacks. Without it, it would always pass or always fail."""
+    atype = assertion.type
+    if atype in (AssertionType.min_words, AssertionType.max_words, AssertionType.max_lines):
+        try:
+            return None if int(str(assertion.value)) >= 0 else "needs a 'value' of 0 or more"
+        except ValueError:
+            return "needs a whole number as 'value'"
+    if atype in (AssertionType.regex_match, AssertionType.regex_not_match):
+        return None if assertion.pattern or assertion.value else "requires 'pattern'"
+    given: dict[AssertionType, tuple[str, bool]] = {
+        AssertionType.json_keys_present: ("keys", bool(assertion.keys or assertion.values)),
+        AssertionType.section_headers: ("headers", bool(assertion.headers or assertion.values)),
+        AssertionType.tool_called: ("tool", bool(assertion.tool or assertion.values or assertion.value)),
+        AssertionType.tool_not_called: ("tool", bool(assertion.tool or assertion.values or assertion.value)),
+        AssertionType.command_present: (
+            "command", bool(assertion.command or assertion.values or assertion.value)
+        ),
+    }
+    if atype in (AssertionType.contains_all, AssertionType.contains_any, AssertionType.not_contains):
+        given[atype] = ("values", bool(assertion.values) or assertion.value is not None)
+    field, present = given.get(atype, ("", True))
+    if not present:
+        return f"needs '{field}'"
+    if "" in assertion.values or assertion.value == "":
+        return "has an empty string, which matches everything"
+    return None
+
+
 def load_eval_suite(skill_dir: Path | str, suite_path: Path | str | None = None) -> EvalSuite:
     """Load and validate evals.yaml for a skill directory."""
-    skill_path = Path(skill_dir)
+    skill_path = _skill_folder(skill_dir)
     resolved_suite = Path(suite_path) if suite_path else (skill_path / "evals.yaml")
     if not resolved_suite.is_file():
         raise FileNotFoundError(f"evals.yaml not found at {resolved_suite}")
@@ -140,14 +178,15 @@ def load_eval_suite(skill_dir: Path | str, suite_path: Path | str | None = None)
             raise ValueError(f"{resolved_suite}: duplicate prompt id '{prompt.id}'")
         seen_ids.add(prompt.id)
         for idx, assertion in enumerate(prompt.assertions):
+            lack = _needs(assertion)
+            if lack:
+                raise ValueError(
+                    f"{resolved_suite}: prompt '{prompt.id}' assertion[{idx}] ({assertion.type.value}) {lack}"
+                )
             if assertion.type in (AssertionType.regex_match, AssertionType.regex_not_match):
                 pattern = assertion.pattern if assertion.pattern is not None else (
-                    str(assertion.value) if assertion.value is not None else None
+                    str(assertion.value)
                 )
-                if not pattern:
-                    raise ValueError(
-                        f"{resolved_suite}: prompt '{prompt.id}' assertion[{idx}] ({assertion.type.value}) requires 'pattern'"
-                    )
                 try:
                     re.compile(pattern)
                 except re.error as exc:
@@ -160,12 +199,41 @@ def load_eval_suite(skill_dir: Path | str, suite_path: Path | str | None = None)
     return suite
 
 
+def _suite_warnings(suite: EvalSuite, raw: dict[str, Any]) -> list[ValidationIssue]:
+    """Point out what loads but does not do what its author meant."""
+    warnings: list[ValidationIssue] = []
+
+    def _unknown(data: Any, model: type[BaseModel], location: str) -> None:
+        extra = sorted(str(k) for k in data if k not in model.model_fields) if isinstance(data, dict) else []
+        if extra:
+            warnings.append(
+                ValidationIssue(
+                    level="warning", location=location, message=f"unknown field(s) are ignored: {', '.join(extra)}"
+                )
+            )
+
+    _unknown(raw, EvalSuite, "suite")
+    _unknown(raw.get("defaults"), SuiteDefaults, "suite:defaults")
+    for prompt, data in zip(suite.prompts, raw["prompts"]):
+        location = f"prompt:{prompt.id}"
+        _unknown(data, GoldenPrompt, location)
+        if not prompt.assertions:
+            if prompt.expect_skill_triggered is None and not prompt.rubric:
+                message = "checks nothing, so it always passes"
+            elif prompt.expect_skill_triggered is None:
+                message = "has only a rubric, so it always passes unless --judge is on"
+            else:
+                message = "has no assertions, and only the mock runner can report expect_skill_triggered"
+            warnings.append(ValidationIssue(level="warning", location=location, message=message))
+    return warnings
+
+
 def validate_skill_and_suite(
     skill_dir: Path | str,
     suite_path: Path | str | None = None,
 ) -> ValidationResult:
     """Validate SKILL.md frontmatter/length and evals.yaml schema with zero network calls."""
-    skill_path = Path(skill_dir)
+    skill_path = _skill_folder(skill_dir)
     skill_md_path = skill_path / "SKILL.md"
     resolved_suite = Path(suite_path) if suite_path else (skill_path / "evals.yaml")
     issues: list[ValidationIssue] = []
@@ -244,6 +312,7 @@ def validate_skill_and_suite(
                         message=f"suite skill_name '{suite.skill_name}' differs from SKILL.md name '{skill_name}'",
                     )
                 )
+            issues.extend(_suite_warnings(suite, yaml.safe_load(resolved_suite.read_text(encoding="utf-8"))))
             for prompt in suite.prompts:
                 for rel_ctx in prompt.context_files:
                     ctx_path = (skill_path / rel_ctx).resolve()

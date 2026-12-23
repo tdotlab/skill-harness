@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
@@ -11,11 +12,11 @@ import typer
 
 from skill_harness.differ import diff_runs
 from skill_harness.engine import EvalEngine
-from skill_harness.loader import scaffold_eval_suite, validate_skill_and_suite
+from skill_harness.loader import parse_skill_md, scaffold_eval_suite, validate_skill_and_suite
 from skill_harness.models import RunMode, RunSummaryWithDiff
 from skill_harness.reporters import render_html, render_json, render_markdown, render_terminal
 from skill_harness.runners.base import RunnerConfigError, RunnerError, create_runner
-from skill_harness.storage import RunStorage
+from skill_harness.storage import RunStorage, redact_secrets
 
 app = typer.Typer(
     name="skill-harness",
@@ -46,12 +47,25 @@ def _render_output(obj: Any, fmt: OutputFormat, storage: RunStorage | None = Non
 
 
 def _emit(text: str, out: Optional[Path]) -> None:
+    text = redact_secrets(text)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
         typer.echo(f"Wrote report to {out}")
     else:
         typer.echo(text, nl=not text.endswith("\n"))
+
+
+def _report_errors(count: int) -> int:
+    """Say that a run is incomplete; returns the exit code for that, or 0."""
+    if not count:
+        return 0
+    typer.echo(
+        f"Incomplete: {count} prompt(s) could not be run or judged. The rest is saved; "
+        "run again and only the missing answers are requested.",
+        err=True,
+    )
+    return 2
 
 
 @app.command()
@@ -103,7 +117,7 @@ def run(
     judge: bool = typer.Option(False, "--judge", help="Enable LLM-as-a-judge rubric grading"),
     judge_model: Optional[str] = typer.Option(None, "--judge-model", help="Model for LLM judge"),
     baseline: str = typer.Option(
-        "none", "--baseline", help="Compare against baseline: run_id|pinned|latest|none"
+        "none", "--baseline", help="Compare against baseline: run_id|pinned|latest|none or a baseline name"
     ),
     drift_threshold: float = typer.Option(
         0.35, "--drift-threshold", min=0.0, max=1.0, help="Normalized edit distance threshold"
@@ -111,7 +125,7 @@ def run(
     format: OutputFormat = typer.Option(OutputFormat.terminal, "--format", help="Output format"),
     out: Optional[Path] = typer.Option(None, "--out", help="Write report to file path"),
     fail_on_regression: bool = typer.Option(
-        False, "--fail-on-regression", help="Exit 1 if any PASS -> FAIL regression occurs"
+        False, "--fail-on-regression", help="Exit 1 if any PASS -> FAIL regression occurs (needs --baseline)"
     ),
     min_pass_rate: Optional[float] = typer.Option(
         None, "--min-pass-rate", min=0.0, max=1.0, help="Exit 1 if pass rate < threshold"
@@ -162,7 +176,30 @@ def run(
                 exit_code = 1
             if fail_on_regression and ab_report.diff.summary.regressions > 0:
                 exit_code = 1
-            raise typer.Exit(code=exit_code)
+            errored = (
+                ab_report.without_skill_run.metadata.errored_prompts
+                + ab_report.with_skill_run.metadata.errored_prompts
+            )
+            raise typer.Exit(code=_report_errors(errored) or exit_code)
+
+        # Settle what to compare with before spending anything on the run.
+        baseline_run_id: str | None = None
+        wanted = baseline.strip().lower() or "none"
+        if wanted == "none":
+            if fail_on_regression:
+                raise ValueError(
+                    "--fail-on-regression needs something to compare with: add --baseline "
+                    "pinned, latest or a run id"
+                )
+        elif wanted != "latest":
+            skill_name = parse_skill_md(skill_dir).frontmatter.name
+            baseline_run_id = storage.resolve_baseline_run_id(baseline, skill_name=skill_name)
+            if baseline_run_id is None:
+                raise ValueError(
+                    f"No baseline is pinned for '{skill_name}'. Pin one with "
+                    "`skill-harness baseline set <run_id>`"
+                )
+            base_run = storage.load_run(baseline_run_id)
 
         run_record = engine.run_suite(
             skill_dir=skill_dir,
@@ -178,25 +215,28 @@ def run(
         )
 
         diff_report = None
-        baseline_run_id: str | None = None
-        if baseline and baseline.lower() != "none":
+        if wanted == "latest":
             baseline_run_id = storage.resolve_baseline_run_id(
-                baseline,
+                "latest",
                 skill_name=run_record.metadata.skill_name,
                 exclude_run_id=run_record.metadata.run_id,
+                like=run_record.metadata,
             )
-            if baseline_run_id is not None:
+            if baseline_run_id is None:
+                typer.echo("Note: no earlier run like this one, so nothing was compared.", err=True)
+            else:
                 base_run = storage.load_run(baseline_run_id)
-                skill_a = storage.load_skill_snapshot(baseline_run_id)
-                skill_b = storage.load_skill_snapshot(run_record.metadata.run_id)
-                diff_report = diff_runs(
-                    base_run,
-                    run_record,
-                    skill_a=skill_a,
-                    skill_b=skill_b,
-                    drift_threshold=drift_threshold,
-                )
-                storage.save_latest_diff(diff_report)
+        if baseline_run_id is not None:
+            skill_a = storage.load_skill_snapshot(baseline_run_id)
+            skill_b = storage.load_skill_snapshot(run_record.metadata.run_id)
+            diff_report = diff_runs(
+                base_run,
+                run_record,
+                skill_a=skill_a,
+                skill_b=skill_b,
+                drift_threshold=drift_threshold,
+            )
+            storage.save_latest_diff(diff_report)
 
         summary_obj = RunSummaryWithDiff(
             run=run_record, baseline_run_id=baseline_run_id, diff=diff_report
@@ -213,7 +253,7 @@ def run(
         elif mode == RunMode.with_skill and run_record.metadata.failed_prompts > 0:
             exit_code = 1
 
-        raise typer.Exit(code=exit_code)
+        raise typer.Exit(code=_report_errors(run_record.metadata.errored_prompts) or exit_code)
 
     except typer.Exit:
         raise
@@ -221,7 +261,10 @@ def run(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     except RunnerError as exc:
-        typer.echo(f"Runner error: {exc}", err=True)
+        typer.echo(redact_secrets(f"Runner error: {exc}"), err=True)
+        raise typer.Exit(code=2) from exc
+    except OSError as exc:
+        typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
 
 
@@ -310,6 +353,10 @@ def runs_list(
 
 
 def main() -> None:
+    # Reports use characters that Windows' legacy code pages cannot print.
+    for stream in (sys.stdout, sys.stderr):
+        if (stream.encoding or "").lower().replace("-", "") != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     app()
 
 

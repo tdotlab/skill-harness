@@ -6,6 +6,8 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from skill_harness.models import GoldenPrompt, RunnerConfig, RunnerOutput, SkillPackage
 
 NEUTRAL_SYSTEM_PROMPT = (
@@ -19,6 +21,10 @@ class RunnerError(RuntimeError):
 
 class RunnerConfigError(RunnerError):
     """Error raised when runner configuration or credentials are invalid/missing."""
+
+
+class RunnerRequestError(RunnerError):
+    """The provider rejected the request itself, so repeating it cannot help."""
 
 
 def build_system_prompt(skill: SkillPackage | None, include_refs: bool = False) -> str:
@@ -70,9 +76,70 @@ class BaseRunner(ABC):
 
     name: str = "base"
 
+    def cache_identity(self, config: RunnerConfig) -> dict[str, Any]:
+        """Everything about this runner, beyond its name, that can change an answer."""
+        return {"model": config.model}
+
     @abstractmethod
     def run(self, system_prompt: str, user_prompt: str, config: RunnerConfig) -> RunnerOutput:
         """Execute a single prompt against the underlying model or agent."""
+
+
+def request_json(
+    label: str,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    unsupported: set[str] | None = None,
+) -> dict[str, Any]:
+    """POST a model request and return the JSON object it answers with.
+
+    Newer models refuse sampling settings such as ``temperature``, and some want
+    ``max_completion_tokens`` in place of ``max_tokens``. A refusal that names one of
+    them is answered by sending the request again without it; ``unsupported`` remembers
+    that for the runner's later calls.
+    """
+    unsupported = unsupported if unsupported is not None else set()
+
+    def _adapted() -> dict[str, Any]:
+        body = dict(payload)
+        if "temperature" in unsupported:
+            body.pop("temperature", None)
+        if "max_tokens" in unsupported and "max_tokens" in body:
+            body["max_completion_tokens"] = body.pop("max_tokens")
+        return body
+
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(url, json=_adapted(), headers=headers)
+            for _ in range(2):
+                if resp.status_code != 400:
+                    break
+                body = _adapted()
+                if "temperature" in body and "temperature" in resp.text:
+                    unsupported.add("temperature")
+                elif "max_tokens" in body and "max_completion_tokens" in resp.text:
+                    unsupported.add("max_tokens")
+                else:
+                    break
+                resp = client.post(url, json=_adapted(), headers=headers)
+    except httpx.HTTPError as exc:
+        raise RunnerError(f"{label} API request failed: {exc or type(exc).__name__}") from exc
+
+    if resp.is_error:
+        message = f"{label} API request failed: HTTP {resp.status_code}: {resp.text.strip()[:500]}"
+        # Bad key, unknown model, malformed request: the same call will fail the same way.
+        if resp.status_code < 500 and resp.status_code not in (408, 409, 425, 429):
+            raise RunnerRequestError(message)
+        raise RunnerError(message)
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RunnerError(f"{label} API did not answer with JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RunnerError(f"{label} API answered with {type(data).__name__} instead of an object")
+    return data
 
 
 def create_runner(name: str, **kwargs: Any) -> BaseRunner:

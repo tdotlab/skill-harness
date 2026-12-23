@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from skill_harness.models import (
     BaselineRecord,
@@ -20,6 +22,7 @@ from skill_harness.models import (
     SingleAttemptResult,
 )
 
+_SECRET_NAME_RE = re.compile(r"(?:API_?KEY|TOKEN|SECRET|PASSWORD)$", re.IGNORECASE)
 _SECRET_ENV_VARS = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -29,12 +32,18 @@ _SECRET_ENV_VARS = (
 
 
 def redact_secrets(text: str) -> str:
-    """Redact any active API key environment variable values from persisted text."""
+    """Redact the values of API key, token and password environment variables."""
     result = text
-    for env_name in _SECRET_ENV_VARS:
-        val = os.environ.get(env_name, "").strip()
-        if len(val) >= 4 and val in result:
-            result = result.replace(val, f"[REDACTED:{env_name}]")
+    found: list[tuple[str, str]] = []
+    for env_name, raw in os.environ.items():
+        val = raw.strip()
+        known = env_name in _SECRET_ENV_VARS
+        if len(val) >= (4 if known else 12) and (known or _SECRET_NAME_RE.search(env_name)):
+            found.append((env_name, val))
+    # Longest first, so a key that contains another one is not left half visible.
+    for env_name, val in sorted(found, key=lambda item: (-len(item[1]), item[0])):
+        for form in {val, json.dumps(val)[1:-1]}:
+            result = result.replace(form, f"[REDACTED:{env_name}]")
     return result
 
 
@@ -47,8 +56,13 @@ def compute_cache_key(
     run_index: int,
     include_refs: bool = False,
     refs_sha256: str = "",
+    context: dict[str, Any] | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 content-addressed cache key."""
+    """Compute a deterministic SHA-256 content-addressed cache key.
+
+    ``context`` carries whatever else decides the graded result: the prompt text as sent,
+    the runner's settings and the judge's.
+    """
     payload = {
         "skill_sha256": skill_sha256 if mode != RunMode.without_skill else "NO_SKILL",
         "include_refs": include_refs if mode != RunMode.without_skill else False,
@@ -58,6 +72,7 @@ def compute_cache_key(
         "model": model or "",
         "mode": mode.value,
         "run_index": run_index,
+        "context": context or {},
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -73,6 +88,19 @@ def generate_run_id(skill_sha256: str, suite_sha256: str, mode: RunMode) -> str:
 
 def _safe_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write a file whole or not at all, so an interrupted run leaves no torn JSON."""
+    tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+_RESERVED_BASELINE_NAMES = ("none", "latest", "pinned")
 
 
 class RunStorage:
@@ -109,12 +137,15 @@ class RunStorage:
         outputs_dir.mkdir(parents=True, exist_ok=True)
 
         # Redact any accidental secret leakage before writing to disk
-        serialized_run = redact_secrets(run.model_dump_json(indent=2))
-        (run_dir / "run.json").write_text(serialized_run, encoding="utf-8")
         (run_dir / "skill_snapshot.md").write_text(redact_secrets(skill_raw_content), encoding="utf-8")
 
+        taken: set[str] = set()
         for result in run.results:
             safe_pid = _safe_filename(result.prompt_id)
+            if safe_pid.lower() in taken:
+                # "a/b" and "a_b" (or "A" and "a" on Windows) would share one file.
+                safe_pid += "-" + hashlib.sha256(result.prompt_id.encode("utf-8")).hexdigest()[:8]
+            taken.add(safe_pid.lower())
             (outputs_dir / f"{safe_pid}.txt").write_text(
                 redact_secrets(result.output_text), encoding="utf-8"
             )
@@ -126,6 +157,8 @@ class RunStorage:
                     redact_secrets(tools_json), encoding="utf-8"
                 )
 
+        # Last, because a run counts as saved once its run.json is there.
+        _write_atomic(run_dir / "run.json", redact_secrets(run.model_dump_json(indent=2)))
         return run_dir
 
     def load_run(self, run_id: str) -> RunRecord:
@@ -165,12 +198,20 @@ class RunStorage:
         return [item[2] for item in entries[:limit]]
 
     def get_latest_run(
-        self, skill_name: str | None = None, exclude_run_id: str | None = None
+        self,
+        skill_name: str | None = None,
+        exclude_run_id: str | None = None,
+        like: RunMetadata | None = None,
     ) -> RunRecord | None:
-        """Return the most recent RunRecord matching criteria."""
-        metas = self.list_runs(skill_name=skill_name, limit=100)
-        for meta in metas:
+        """Return the most recent RunRecord matching criteria.
+
+        ``like`` keeps to runs made the same way (mode and runner), so a candidate is not
+        compared with the without-skill half of an A/B run or with mock output.
+        """
+        for meta in self.list_runs(skill_name=skill_name, limit=sys.maxsize):
             if exclude_run_id and meta.run_id == exclude_run_id:
+                continue
+            if like and (meta.mode, meta.runner) != (like.mode, like.runner):
                 continue
             return self.load_run(meta.run_id)
         return None
@@ -188,8 +229,15 @@ class RunStorage:
     def set_baseline(self, run_id: str, baseline_name: str = "default") -> BaselineRecord:
         """Pin a run_id as a named baseline for its skill."""
         self._ensure_dirs()
+        if baseline_name.strip().lower() in _RESERVED_BASELINE_NAMES or not baseline_name.strip():
+            raise ValueError(f"'{baseline_name}' has its own meaning for --baseline; pick another name")
         run = self.load_run(run_id)
         meta = run.metadata
+        if meta.errored_prompts:
+            raise ValueError(
+                f"Run '{run_id}' is incomplete: {meta.errored_prompts} prompt(s) never got an answer. "
+                "Run it again before pinning it."
+            )
         record = BaselineRecord(
             skill_name=meta.skill_name,
             baseline_name=baseline_name,
@@ -203,7 +251,7 @@ class RunStorage:
         serialized = json.dumps(
             {k: v.model_dump(mode="json") for k, v in existing.items()}, indent=2
         )
-        self._baseline_file(meta.skill_name).write_text(serialized, encoding="utf-8")
+        _write_atomic(self._baseline_file(meta.skill_name), serialized)
         return record
 
     def get_baseline(self, skill_name: str, baseline_name: str = "default") -> BaselineRecord | None:
@@ -232,6 +280,7 @@ class RunStorage:
         baseline_spec: str,
         skill_name: str,
         exclude_run_id: str | None = None,
+        like: RunMetadata | None = None,
     ) -> str | None:
         """Resolve 'none', 'pinned', 'latest', named baseline, or explicit run_id."""
         spec = baseline_spec.strip()
@@ -241,7 +290,9 @@ class RunStorage:
             rec = self.get_baseline(skill_name, "default")
             return rec.run_id if rec else None
         if spec.lower() == "latest":
-            latest = self.get_latest_run(skill_name=skill_name, exclude_run_id=exclude_run_id)
+            latest = self.get_latest_run(
+                skill_name=skill_name, exclude_run_id=exclude_run_id, like=like
+            )
             return latest.metadata.run_id if latest else None
 
         named = self.get_baseline(skill_name, spec)
@@ -269,7 +320,7 @@ class RunStorage:
         self._ensure_dirs()
         cache_file = self.cache_dir / f"{cache_key}.json"
         to_store = attempt.model_copy(update={"cached": False, "cache_key": cache_key})
-        cache_file.write_text(redact_secrets(to_store.model_dump_json(indent=2)), encoding="utf-8")
+        _write_atomic(cache_file, redact_secrets(to_store.model_dump_json(indent=2)))
 
     def save_latest_diff(self, diff: DiffReport) -> None:
         """Persist the latest DiffReport JSON for quick inspection / MCP resource."""

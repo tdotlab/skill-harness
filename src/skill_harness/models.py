@@ -48,6 +48,7 @@ class DiffStatus(str, Enum):
     STILL_FAILING = "STILL_FAILING"
     STILL_PASSING = "STILL_PASSING"
     FLAKY_SHIFT = "FLAKY_SHIFT"
+    NOT_RUN = "NOT_RUN"
     ADDED = "ADDED"
     REMOVED = "REMOVED"
 
@@ -214,6 +215,8 @@ class PromptResult(BaseModel):
     latency_ms: float = 0.0
     cost_usd: float = 0.0
     cached_hits: int = 0
+    trigger_skipped: bool = False
+    error: str | None = None
 
 
 class RunMetadata(BaseModel):
@@ -235,6 +238,8 @@ class RunMetadata(BaseModel):
     passed_prompts: int = 0
     failed_prompts: int = 0
     flaky_prompts: int = 0
+    errored_prompts: int = 0
+    trigger_checks_skipped: int = 0
     pass_rate: float = 0.0
     avg_rubric_score: float | None = None
     total_input_tokens: int = 0
@@ -308,6 +313,7 @@ class DiffSummary(BaseModel):
     still_failing: int = 0
     still_passing: int = 0
     flaky_shift: int = 0
+    not_run: int = 0
     added: int = 0
     removed: int = 0
     high_drift_count: int = 0
