@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import os
 import time
-
-import httpx
+from typing import Any
 
 from skill_harness.models import RunnerConfig, RunnerOutput, ToolCall
-from skill_harness.runners.base import BaseRunner, RunnerConfigError, RunnerError
+from skill_harness.runners.base import BaseRunner, RunnerConfigError, RunnerError, request_json
 
 
 class GeminiRunner(BaseRunner):
@@ -25,6 +24,10 @@ class GeminiRunner(BaseRunner):
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
         self.default_model = default_model
+        self._unsupported: set[str] = set()
+
+    def cache_identity(self, config: RunnerConfig) -> dict[str, Any]:
+        return {"model": config.model or self.default_model, "base_url": self.base_url}
 
     def run(self, system_prompt: str, user_prompt: str, config: RunnerConfig) -> RunnerOutput:
         api_key = os.environ.get(self.api_key_env, "").strip()
@@ -49,13 +52,9 @@ class GeminiRunner(BaseRunner):
         }
 
         t0 = time.perf_counter()
-        try:
-            with httpx.Client(timeout=config.timeout_seconds) as client:
-                resp = client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-        except httpx.HTTPError as exc:
-            raise RunnerError(f"Gemini API request failed: {exc}") from exc
+        data = request_json(
+            "Gemini", url, payload, headers, config.timeout_seconds, self._unsupported
+        )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         candidates = data.get("candidates") or []
@@ -79,8 +78,8 @@ class GeminiRunner(BaseRunner):
             text="".join(text_parts),
             tool_calls=tool_calls,
             skill_triggered=None,
-            input_tokens=int(usage.get("promptTokenCount", 0)),
-            output_tokens=int(usage.get("candidatesTokenCount", 0)),
+            input_tokens=int(usage.get("promptTokenCount") or 0),
+            output_tokens=int(usage.get("candidatesTokenCount") or 0),
             latency_ms=latency_ms,
             model=model,
         )

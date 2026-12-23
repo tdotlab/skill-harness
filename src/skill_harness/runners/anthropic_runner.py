@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 import time
-
-import httpx
+from typing import Any
 
 from skill_harness.models import RunnerConfig, RunnerOutput, ToolCall
-from skill_harness.runners.base import BaseRunner, RunnerConfigError, RunnerError
+from skill_harness.runners.base import BaseRunner, RunnerConfigError, request_json
+
+MIN_MAX_TOKENS = 16_000
 
 
 class AnthropicRunner(BaseRunner):
@@ -20,11 +21,15 @@ class AnthropicRunner(BaseRunner):
         self,
         base_url: str | None = None,
         api_key_env: str = "ANTHROPIC_API_KEY",
-        default_model: str = "claude-sonnet-4-20250514",
+        default_model: str = "claude-sonnet-5-6",
     ) -> None:
         self.base_url = (base_url or os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
         self.api_key_env = api_key_env
         self.default_model = default_model
+        self._unsupported: set[str] = set()
+
+    def cache_identity(self, config: RunnerConfig) -> dict[str, Any]:
+        return {"model": config.model or self.default_model, "base_url": self.base_url}
 
     def run(self, system_prompt: str, user_prompt: str, config: RunnerConfig) -> RunnerOutput:
         api_key = os.environ.get(self.api_key_env, "").strip()
@@ -38,7 +43,8 @@ class AnthropicRunner(BaseRunner):
         payload = {
             "model": model,
             "system": system_prompt,
-            "max_tokens": config.max_tokens,
+            # Current models think before they answer, and that counts against max_tokens.
+            "max_tokens": max(config.max_tokens, MIN_MAX_TOKENS),
             "temperature": config.temperature,
             "messages": [{"role": "user", "content": user_prompt}],
         }
@@ -49,13 +55,9 @@ class AnthropicRunner(BaseRunner):
         }
 
         t0 = time.perf_counter()
-        try:
-            with httpx.Client(timeout=config.timeout_seconds) as client:
-                resp = client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-        except httpx.HTTPError as exc:
-            raise RunnerError(f"Anthropic API request failed: {exc}") from exc
+        data = request_json(
+            "Anthropic", url, payload, headers, config.timeout_seconds, self._unsupported
+        )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         text_parts: list[str] = []
@@ -74,8 +76,9 @@ class AnthropicRunner(BaseRunner):
             text="\n".join(text_parts),
             tool_calls=tool_calls,
             skill_triggered=None,
-            input_tokens=int(usage.get("input_tokens", 0)),
-            output_tokens=int(usage.get("output_tokens", 0)),
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
             latency_ms=latency_ms,
             model=data.get("model") or model,
+            raw_metadata={"stop_reason": data.get("stop_reason")},
         )

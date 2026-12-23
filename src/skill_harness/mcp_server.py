@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import logging
+import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,7 @@ logging.basicConfig(
 )
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from skill_harness.differ import diff_runs, get_prompt_diff_detail
 from skill_harness.engine import EvalEngine
@@ -37,8 +41,27 @@ from skill_harness.models import (
     ScaffoldResult,
     ValidationResult,
 )
-from skill_harness.runners.base import create_runner
-from skill_harness.storage import RunStorage
+from skill_harness.runners.base import BaseRunner, RunnerError, create_runner
+from skill_harness.runners.cli_agent_runner import CLI_PRESETS
+from skill_harness.storage import RunStorage, redact_secrets
+
+
+def _explained(tool: Callable[..., Any]) -> Callable[..., Any]:
+    """Pass the reason for an expected failure on to the agent.
+
+    The MCP library keeps the text of ordinary exceptions to itself, which would leave
+    "no such run" or "API key missing" as a bare "Error executing tool".
+    """
+
+    @functools.wraps(tool)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return tool(*args, **kwargs)
+        except (OSError, ValueError, KeyError, RunnerError) as exc:
+            reason = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+            raise ToolError(redact_secrets(str(reason))) from exc
+
+    return wrapper
 
 
 def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
@@ -57,12 +80,26 @@ def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
     def _storage() -> RunStorage:
         return RunStorage(storage_dir)
 
+    def _runner(name: str, model: str | None) -> BaseRunner:
+        runner = create_runner(name)
+        # On the command line --model may hold a whole command. Here it comes from an
+        # agent, which must not get a way to run any program it likes out of an eval tool.
+        if runner.name == "cli" and model and not os.environ.get("SKILL_HARNESS_CLI_CMD"):
+            if model.strip() not in CLI_PRESETS:
+                raise ValueError(
+                    f"With the cli runner, model must be one of {sorted(CLI_PRESETS)}. Set "
+                    "SKILL_HARNESS_CLI_CMD where the server starts to use another command."
+                )
+        return runner
+
     @mcp.tool()
+    @_explained
     def validate_skill_suite(skill_dir: str, suite_path: str | None = None) -> ValidationResult:
         """Validate SKILL.md frontmatter and evals.yaml schema with zero network or token cost."""
         return validate_skill_and_suite(skill_dir, suite_path)
 
     @mcp.tool()
+    @_explained
     def scaffold_golden_suite(
         skill_dir: str, prompt_count: int = 10, overwrite: bool = False
     ) -> ScaffoldResult:
@@ -70,6 +107,7 @@ def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
         return scaffold_eval_suite(skill_dir, prompt_count=prompt_count, overwrite=overwrite)
 
     @mcp.tool()
+    @_explained
     def run_skill_eval(
         skill_dir: str,
         runner: str,
@@ -82,7 +120,7 @@ def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
     ) -> RunSummaryWithDiff:
         """Run all or selected golden prompts for a skill and optionally diff against pinned/latest baseline."""
         storage = _storage()
-        runner_impl = create_runner(runner)
+        runner_impl = _runner(runner, model)
         engine = EvalEngine(runner=runner_impl, storage=storage)
         run_mode = RunMode(mode)
         if run_mode == RunMode.ab:
@@ -105,7 +143,10 @@ def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
             )
             if baseline_run_id is None:
                 baseline_run_id = storage.resolve_baseline_run_id(
-                    "latest", skill_name=record.metadata.skill_name, exclude_run_id=record.metadata.run_id
+                    "latest",
+                    skill_name=record.metadata.skill_name,
+                    exclude_run_id=record.metadata.run_id,
+                    like=record.metadata,
                 )
             if baseline_run_id is not None:
                 base_run = storage.load_run(baseline_run_id)
@@ -120,16 +161,18 @@ def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
         return RunSummaryWithDiff(run=record, baseline_run_id=baseline_run_id, diff=diff_report)
 
     @mcp.tool()
+    @_explained
     def run_ab_skill_lift(
         skill_dir: str, runner: str, model: str | None = None
     ) -> ABLiftReport:
         """Run without-skill vs with-skill back-to-back to measure skill lift over baseline."""
         storage = _storage()
-        runner_impl = create_runner(runner)
+        runner_impl = _runner(runner, model)
         engine = EvalEngine(runner=runner_impl, storage=storage)
         return engine.run_ab(skill_dir=skill_dir, model=model)
 
     @mcp.tool()
+    @_explained
     def compare_skill_runs(
         run_a: str,
         run_b: str,
@@ -152,16 +195,19 @@ def create_mcp_server(storage_dir: Path | str | None = None) -> MCPServer:
         return report
 
     @mcp.tool()
+    @_explained
     def promote_baseline(run_id: str, baseline_name: str = "default") -> BaselineRecord:
         """Pin a run_id as a named baseline for its skill."""
         return _storage().set_baseline(run_id, baseline_name=baseline_name)
 
     @mcp.tool()
+    @_explained
     def list_skill_runs(skill_name: str | None = None, limit: int = 20) -> list[RunMetadata]:
         """List recent evaluation runs in the workspace."""
         return _storage().list_runs(skill_name=skill_name, limit=limit)
 
     @mcp.tool()
+    @_explained
     def get_prompt_diff(run_a: str, run_b: str, prompt_id: str) -> PromptDiffDetail:
         """Inspect the full unified output diff and assertion flips for a single prompt."""
         return get_prompt_diff_detail(_storage(), run_a, run_b, prompt_id)

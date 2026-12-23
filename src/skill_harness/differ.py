@@ -73,6 +73,10 @@ def _classify_prompt(a: PromptResult | None, b: PromptResult | None) -> DiffStat
         return DiffStatus.REMOVED
     assert a is not None and b is not None
 
+    # A lost API call or a silent judge says nothing about the skill.
+    if a.error or b.error:
+        return DiffStatus.NOT_RUN
+
     # Full deterministic flips take precedence (100% -> 0% or 0% -> 100%)
     if a.passed and not b.passed and not b.flaky:
         return DiffStatus.REGRESSION
@@ -194,6 +198,7 @@ def diff_runs(
         still_failing=counts[DiffStatus.STILL_FAILING],
         still_passing=counts[DiffStatus.STILL_PASSING],
         flaky_shift=counts[DiffStatus.FLAKY_SHIFT],
+        not_run=counts[DiffStatus.NOT_RUN],
         added=counts[DiffStatus.ADDED],
         removed=counts[DiffStatus.REMOVED],
         high_drift_count=high_drift_count,

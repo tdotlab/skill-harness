@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from skill_harness.models import (
     ABLiftReport,
     DiffReport,
@@ -9,6 +11,19 @@ from skill_harness.models import (
     RunRecord,
     RunSummaryWithDiff,
 )
+from skill_harness.reporters.terminal import trigger_note
+
+
+def _cell(text: str) -> str:
+    """Make text safe inside one table cell."""
+    return " ".join(text.split()).replace("|", "\\|").replace("<", "&lt;")
+
+
+def _diff_block(text: str) -> list[str]:
+    """Fence a diff with more backticks than it contains, so it cannot close the fence."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}diff", text.rstrip(), fence]
 
 
 def _render_run_md(run: RunRecord) -> str:
@@ -20,6 +35,12 @@ def _render_run_md(run: RunRecord) -> str:
         f"- **Mode**: `{m.mode.value}` | **Runner**: `{m.runner}` (`{m.model or 'default'}`)",
         f"- **Pass Rate**: **{m.passed_prompts}/{m.total_prompts} ({m.pass_rate:.1%})** | Flaky: `{m.flaky_prompts}`",
         f"- **Tokens**: `{m.total_input_tokens}` in / `{m.total_output_tokens}` out | **Latency**: `{m.total_latency_ms:.1f} ms`",
+    ]
+    if m.errored_prompts:
+        lines.append(f"- **Incomplete**: {m.errored_prompts} prompt(s) could not be run or judged")
+    if m.trigger_checks_skipped:
+        lines.append(f"- {trigger_note(m.trigger_checks_skipped)}")
+    lines += [
         "",
         "| Prompt ID | Category | Status | Runs | Details |",
         "| --- | --- | --- | --- | --- |",
@@ -27,16 +48,24 @@ def _render_run_md(run: RunRecord) -> str:
     for r in run.results:
         status = "FLAKY" if r.flaky else ("PASS" if r.passed else "FAIL")
         fails = [a.message for a in r.assertion_results if not a.passed]
-        detail = "; ".join(fails) if fails else "OK"
+        if r.error:
+            status = "ERROR"
+            fails.insert(0, r.error)
+        detail = _cell("; ".join(fails)) if fails else "OK"
         lines.append(
-            f"| `{r.prompt_id}` | `{r.category.value}` | **{status}** | {r.pass_count}/{r.total_runs} | {detail} |"
+            f"| `{_cell(r.prompt_id)}` | `{r.category.value}` | **{status}** | {r.pass_count}/{r.total_runs} | {detail} |"
         )
     return "\n".join(lines)
 
 
 def _render_diff_md(diff: DiffReport) -> str:
     s = diff.summary
-    badge = "BLOCKED (Regressions Detected)" if s.regressions > 0 else "PASS (No Regressions)"
+    if s.regressions > 0:
+        badge = "BLOCKED (Regressions Detected)"
+    elif s.not_run > 0:
+        badge = "INCOMPLETE (Some Prompts Not Run)"
+    else:
+        badge = "PASS (No Regressions)"
     lines = [
         f"## `skill-harness` Diff Report: `{diff.skill_name}` — {badge}",
         "",
@@ -45,7 +74,7 @@ def _render_diff_md(diff: DiffReport) -> str:
         f"- **Pass Rate**: `{s.pass_rate_a:.1%}` -> `{s.pass_rate_b:.1%}` (**{s.pass_rate_delta:+.1%}**)",
         f"- **Breakdown**: `{s.regressions}` regressions, `{s.improved}` improved, "
         f"`{s.still_failing}` still failing, `{s.still_passing}` still passing, "
-        f"`{s.flaky_shift}` flaky shifts, `{s.high_drift_count}` high drift",
+        f"`{s.flaky_shift}` flaky shifts, `{s.not_run}` not run, `{s.high_drift_count}` high drift",
         "",
         "| Prompt ID | Status | Before | After | Drift | Flips |",
         "| --- | --- | --- | --- | --- | --- |",
@@ -56,7 +85,7 @@ def _render_diff_md(diff: DiffReport) -> str:
         before_s = f"{p.before_pass_count}/{p.before_total_runs}" if p.before_total_runs else "-"
         after_s = f"{p.after_pass_count}/{p.after_total_runs}" if p.after_total_runs else "-"
         lines.append(
-            f"| `{p.prompt_id}` | **{p.status.value}** | {before_s} | {after_s} | {drift_txt} | {flips} |"
+            f"| `{_cell(p.prompt_id)}` | **{p.status.value}** | {before_s} | {after_s} | {drift_txt} | {flips} |"
         )
 
     if diff.skill_diff:
@@ -66,9 +95,7 @@ def _render_diff_md(diff: DiffReport) -> str:
                 "<details>",
                 "<summary>SKILL.md Diff</summary>",
                 "",
-                "```diff",
-                diff.skill_diff.rstrip(),
-                "```",
+                *_diff_block(diff.skill_diff),
                 "",
                 "</details>",
             ]
@@ -82,9 +109,7 @@ def _render_diff_md(diff: DiffReport) -> str:
                     "<details>",
                     f"<summary>Output Diff: {p.prompt_id} ({p.status.value})</summary>",
                     "",
-                    "```diff",
-                    p.unified_output_diff.rstrip(),
-                    "```",
+                    *_diff_block(p.unified_output_diff),
                     "",
                     "</details>",
                 ]

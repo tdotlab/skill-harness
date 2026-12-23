@@ -99,8 +99,9 @@ def _extract_sides_from_unified(unified: str) -> tuple[str, str]:
         return "", ""
     left: list[str] = []
     right: list[str] = []
-    for line in unified.splitlines():
-        if line.startswith(("---", "+++", "@@")):
+    # The first two lines name the files; a later "---" is a removed line of content.
+    for line in unified.splitlines()[2:]:
+        if line.startswith("@@"):
             continue
         if line.startswith("-"):
             left.append(line[1:])

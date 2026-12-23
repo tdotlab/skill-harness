@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any, TypeVar
 
 from skill_harness.differ import diff_runs
 from skill_harness.graders.deterministic import grade_deterministic
@@ -26,10 +29,17 @@ from skill_harness.models import (
 from skill_harness.runners.base import (
     BaseRunner,
     RunnerConfigError,
+    RunnerError,
+    RunnerRequestError,
     build_system_prompt,
     build_user_prompt,
 )
 from skill_harness.storage import RunStorage, compute_cache_key, generate_run_id
+
+_T = TypeVar("_T")
+
+# Raise when grading changes, so results graded by older code are not reused.
+_CACHE_VERSION = 2
 
 
 class EvalEngine:
@@ -40,19 +50,34 @@ class EvalEngine:
         runner: BaseRunner,
         storage: RunStorage,
         judge_runner: BaseRunner | None = None,
+        retry_delay_seconds: float = 1.0,
     ) -> None:
         self.runner = runner
         self.storage = storage
         self.judge_runner = judge_runner
+        self.retry_delay_seconds = retry_delay_seconds
+
+    def _with_retries(self, call: Callable[[], _T], max_retries: int) -> _T:
+        """Repeat a call that may succeed later, waiting a little longer each time."""
+        for attempt in range(max(0, max_retries) + 1):
+            try:
+                return call()
+            except (RunnerConfigError, RunnerRequestError):
+                raise
+            except Exception:
+                if attempt >= max_retries:
+                    raise
+                time.sleep(min(self.retry_delay_seconds * 2**attempt, 30.0))
+        raise AssertionError("unreachable")
 
     def _execute_attempt(
         self,
         *,
-        skill_dir: Path,
         skill_sha256: str,
         refs_sha256: str,
         system_prompt: str,
         prompt: GoldenPrompt,
+        user_prompt: str,
         timeout_seconds: int,
         judge_threshold: float,
         mode: RunMode,
@@ -64,6 +89,31 @@ class EvalEngine:
         use_cache: bool,
         max_retries: int,
     ) -> SingleAttemptResult:
+        extra = {
+            "prompt_id": prompt.id,
+            "category": prompt.category.value,
+            "run_index": run_index,
+            "mode": mode.value,
+        }
+        config = RunnerConfig(
+            model=model, timeout_seconds=timeout_seconds, temperature=0.0, extra=extra
+        )
+        judge = enable_judge and bool(prompt.rubric)
+        judge_runner = self.judge_runner or self.runner
+        context: dict[str, Any] = {
+            "harness": _CACHE_VERSION,
+            "system_prompt": sha256_text(system_prompt),
+            "user_prompt": sha256_text(user_prompt),
+            "runner": self.runner.cache_identity(config),
+        }
+        if judge:
+            context["judge"] = {
+                "runner": judge_runner.name,
+                "settings": judge_runner.cache_identity(
+                    config.model_copy(update={"model": judge_model or model})
+                ),
+                "threshold": judge_threshold,
+            }
         cache_key = compute_cache_key(
             skill_sha256=skill_sha256,
             prompt=prompt,
@@ -73,48 +123,48 @@ class EvalEngine:
             run_index=run_index,
             include_refs=include_refs,
             refs_sha256=refs_sha256,
+            context=context,
         )
         if use_cache:
             cached = self.storage.get_cached_attempt(cache_key)
             if cached is not None:
                 return cached
 
-        user_prompt = build_user_prompt(prompt, skill_dir)
-        config = RunnerConfig(
-            model=model,
-            timeout_seconds=timeout_seconds,
-            temperature=0.0,
-            extra={
-                "prompt_id": prompt.id,
-                "category": prompt.category.value,
-                "run_index": run_index,
-                "mode": mode.value,
-            },
-        )
-
-        last_exc: Exception | None = None
-        output: RunnerOutput | None = None
-        for _ in range(max(1, max_retries + 1)):
-            try:
-                output = self.runner.run(system_prompt, user_prompt, config)
-                break
-            except RunnerConfigError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-
-        if output is None:
-            raise last_exc if last_exc is not None else RuntimeError("Runner produced no output")
+        try:
+            output = self._with_retries(
+                lambda: self.runner.run(system_prompt, user_prompt, config), max_retries
+            )
+        except RunnerConfigError:
+            raise
+        except Exception as exc:
+            # One lost call must not throw away the answers already paid for.
+            return SingleAttemptResult(
+                run_index=run_index,
+                passed=False,
+                deterministic_passed=False,
+                output=RunnerOutput(text="", model=model),
+                cache_key=cache_key,
+                error=str(exc) or type(exc).__name__,
+            )
 
         det_passed, assertion_results, trigger_passed = grade_deterministic(output, prompt)
 
         rubric_result: RubricResult | None = None
         rubric_passed = True
-        if enable_judge and prompt.rubric:
-            j_runner = self.judge_runner or self.runner
-            grader = LLMJudgeGrader(runner=j_runner, model=judge_model or model)
-            rubric_result = grader.grade(prompt, output, threshold=judge_threshold)
-            rubric_passed = rubric_result.passed
+        judge_error: str | None = None
+        if judge:
+            grader = LLMJudgeGrader(runner=judge_runner, model=judge_model or model)
+            try:
+                rubric_result = self._with_retries(
+                    lambda: grader.grade(prompt, output, threshold=judge_threshold), max_retries
+                )
+                judge_error = rubric_result.error
+                rubric_passed = rubric_result.passed
+            except RunnerConfigError:
+                raise
+            except Exception as exc:
+                judge_error = str(exc) or type(exc).__name__
+                rubric_passed = False
 
         attempt = SingleAttemptResult(
             run_index=run_index,
@@ -126,8 +176,10 @@ class EvalEngine:
             output=output,
             cached=False,
             cache_key=cache_key,
+            # A prompt that fails its assertions has failed, whatever the judge would say.
+            error=f"Judge gave no verdict: {judge_error}" if judge_error and det_passed else None,
         )
-        if use_cache:
+        if use_cache and judge_error is None:
             self.storage.save_cached_attempt(cache_key, attempt)
         return attempt
 
@@ -153,6 +205,8 @@ class EvalEngine:
             raise ValueError("runs must be >= 1")
 
         skill_path = Path(skill_dir)
+        if skill_path.is_file():
+            skill_path = skill_path.parent
         skill = parse_skill_md(skill_path, include_refs=include_refs)
         suite = load_eval_suite(skill_path, suite_path)
 
@@ -174,6 +228,9 @@ class EvalEngine:
             else ""
         )
 
+        # Read every context file first: a missing one should stop the run before it costs anything.
+        user_prompts = [build_user_prompt(p, skill_path) for p in selected_prompts]
+
         tasks: list[tuple[int, int, GoldenPrompt]] = []
         for p_idx, prompt in enumerate(selected_prompts):
             for r_idx in range(runs):
@@ -186,11 +243,11 @@ class EvalEngine:
         def _worker(item: tuple[int, int, GoldenPrompt]) -> tuple[int, SingleAttemptResult]:
             p_idx, r_idx, prompt = item
             res = self._execute_attempt(
-                skill_dir=skill_path,
                 skill_sha256=skill.sha256,
                 refs_sha256=refs_sha,
                 system_prompt=system_prompt,
                 prompt=prompt,
+                user_prompt=user_prompts[p_idx],
                 timeout_seconds=suite.defaults.timeout_seconds,
                 judge_threshold=suite.defaults.judge_rubric_pass_threshold,
                 mode=mode,
@@ -214,6 +271,10 @@ class EvalEngine:
                 for p_idx, res in pool.map(_worker, tasks):
                     attempts_by_prompt[p_idx].append(res)
 
+        every_attempt = [a for attempts in attempts_by_prompt.values() for a in attempts]
+        if every_attempt and all(a.error and not a.output.text for a in every_attempt):
+            raise RunnerError(f"No prompt got an answer. First error: {every_attempt[0].error}")
+
         prompt_results: list[PromptResult] = []
         rubric_scores: list[float] = []
         total_in = 0
@@ -224,9 +285,11 @@ class EvalEngine:
         for p_idx, prompt in enumerate(selected_prompts):
             attempts = sorted(attempts_by_prompt[p_idx], key=lambda a: a.run_index)
             pass_count = sum(1 for a in attempts if a.passed)
-            flaky = 0 < pass_count < runs
+            completed = [a for a in attempts if a.error is None]
+            errors = [a.error for a in attempts if a.error is not None]
+            flaky = 0 < pass_count < len(completed)
             overall_passed = pass_count == runs
-            primary = next((a for a in attempts if not a.passed), attempts[0])
+            primary = next((a for a in completed if not a.passed), (completed or attempts)[0])
 
             p_in = sum(a.output.input_tokens for a in attempts)
             p_out = sum(a.output.output_tokens for a in attempts)
@@ -251,7 +314,7 @@ class EvalEngine:
                     pass_count=pass_count,
                     total_runs=runs,
                     flaky=flaky,
-                    deterministic_passed=all(a.deterministic_passed for a in attempts),
+                    deterministic_passed=all(a.deterministic_passed for a in completed or attempts),
                     trigger_passed=primary.trigger_passed,
                     assertion_results=primary.assertion_results,
                     rubric_result=primary.rubric_result,
@@ -264,6 +327,11 @@ class EvalEngine:
                     latency_ms=p_lat,
                     cost_usd=p_cost,
                     cached_hits=cached_hits,
+                    trigger_skipped=(
+                        prompt.expect_skill_triggered is not None
+                        and any(a.trigger_passed is None for a in completed)
+                    ),
+                    error=errors[0] if errors else None,
                 )
             )
 
@@ -276,9 +344,7 @@ class EvalEngine:
 
         run_id = generate_run_id(skill.sha256, suite.sha256, mode)
         resolved_model = model or (
-            prompt_results[0].attempts[0].output.model
-            if prompt_results and prompt_results[0].attempts
-            else None
+            next((a.output.model for a in every_attempt if a.output.model), None)
         )
 
         metadata = RunMetadata(
@@ -299,6 +365,8 @@ class EvalEngine:
             passed_prompts=passed_prompts,
             failed_prompts=failed_prompts,
             flaky_prompts=flaky_prompts,
+            errored_prompts=sum(1 for r in prompt_results if r.error),
+            trigger_checks_skipped=sum(1 for r in prompt_results if r.trigger_skipped),
             pass_rate=pass_rate,
             avg_rubric_score=avg_rubric,
             total_input_tokens=total_in,

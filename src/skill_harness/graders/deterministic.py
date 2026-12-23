@@ -109,7 +109,7 @@ def evaluate_assertion(idx: int, spec: AssertionSpec, output: RunnerOutput) -> A
         candidate = _extract_structured_block(text)
         try:
             parsed = yaml.safe_load(candidate)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             return AssertionResult(index=idx, type=atype.value, passed=False, message=f"Invalid YAML: {exc}")
         if not isinstance(parsed, (dict, list)):
             return AssertionResult(
@@ -185,7 +185,7 @@ def evaluate_assertion(idx: int, spec: AssertionSpec, output: RunnerOutput) -> A
         headers = spec.headers or spec.values
         flags = re.MULTILINE | (re.IGNORECASE if spec.case_insensitive else 0)
         missing = [
-            h for h in headers if not re.search(rf"^#{{1,6}}\s+{re.escape(h)}\b", text, flags=flags)
+            h for h in headers if not re.search(rf"^#{{1,6}}\s+{re.escape(h)}(?!\w)", text, flags=flags)
         ]
         passed = bool(headers) and not missing
         msg = f"All required section headers present: {headers}" if passed else f"Missing headers: {missing}"
@@ -204,11 +204,16 @@ def grade_deterministic(
 
     trigger_passed: bool | None = None
     if prompt.expect_skill_triggered is not None:
+        if output.skill_triggered is None and prompt.assertions:
+            # The API and CLI runners put the skill in the system prompt and cannot see
+            # whether it "triggered". That is no evidence either way, so the prompt is
+            # judged on its assertions, and the run reports how many checks were skipped.
+            return all(r.passed for r in results), results, None
         if output.skill_triggered is None:
             trigger_passed = False
             msg = (
                 f"Expected skill_triggered={prompt.expect_skill_triggered}, "
-                "but runner did not report skill_triggered state"
+                "but this runner cannot report it, and the prompt has no other assertion to grade"
             )
         else:
             trigger_passed = output.skill_triggered == prompt.expect_skill_triggered
